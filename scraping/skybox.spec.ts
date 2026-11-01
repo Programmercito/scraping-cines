@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, Page } from '@playwright/test';
 import dotenv from 'dotenv';
 import { CineDataProcessor, TelegramPublisher, Ciudad, Pelicula, Horario } from './common/common';
 
@@ -31,12 +31,21 @@ interface SkyboxPeliculaEntry {
 interface SkyboxDatosProgramacion {
   start_datetime?: string;
   start_datetime_str1?: string;
+  name?: string;
 }
 
 interface SkyboxProgramacionEntry {
   datos_programacion?: SkyboxDatosProgramacion;
   peliculas?: Record<string, SkyboxPeliculaEntry>;
 }
+
+const CARTELERA_URL = 'https://ecommerce.skyboxcinemas.com.bo/skybox/online/get_data2';
+const FETCH_TIMEOUT_MS = 60_000;
+const POLL_INTERVAL_MS = 5 * 60_000;
+// El cron corre a las 07:50 (America/La_Paz) y Skybox a veces publica la programación
+// del día recién sobre las 09:00-10:00. Esperamos con polling hasta agotar presupuesto.
+// playwright.config.ts fija timeout=100min, así que 90min deja margen para el resto.
+const POLL_BUDGET_MS = 90 * 60_000;
 
 test('skybox-cochabamba', async ({ page }) => {
   const token = process.env.TOKEN;
@@ -46,76 +55,53 @@ test('skybox-cochabamba', async ({ page }) => {
 
   const telegramPublisher = new TelegramPublisher(token || '', chatId || '', telegram || '');
 
-  const carteleraUrl = 'https://ecommerce.skyboxcinemas.com.bo/skybox/online/get_data2';
-  const response = await page.request.get(carteleraUrl);
-  console.log('Skybox cartelera request', { url: carteleraUrl, status: response.status() });
-  expect(response.ok()).toBeTruthy();
-
-  const raw = await response.json();
-  const programaciones = raw && !Array.isArray(raw) ? raw : {};
-  const programacionIds = Object.keys(programaciones);
-  console.log('Skybox cartelera loaded', { programacionCount: programacionIds.length });
-
   const todayIso = getTodayIso();
   const fechaReporte = getTodayFormatted();
+  const dryRun = process.env.DRY_RUN === 'TRUE';
+  console.log('Skybox start', { cine, todayIso, fechaReporte, dryRun });
 
-  const peliculasMap = new Map<string, Pelicula>();
+  let cartelera = new Map<string, Pelicula>();
+  const deadline = Date.now() + POLL_BUDGET_MS;
+  let attempt = 0;
 
-  for (const prgId of programacionIds) {
-    const programacion = programaciones[prgId] as SkyboxProgramacionEntry;
-    const fecha = getDatePart(String(programacion?.datos_programacion?.start_datetime ?? ''));
-    if (fecha !== todayIso) {
-      console.log('Skybox skipped programacion', { prgId, fecha, todayIso });
-      continue;
+  while (true) {
+    attempt++;
+    try {
+      const raw = await fetchCartelera(page, attempt);
+      cartelera = extractTodayMovies(raw, todayIso);
+      console.log('Skybox poll attempt', { attempt, movies: cartelera.size });
+    } catch (error) {
+      console.warn('Skybox poll attempt failed', { attempt, error: String(error) });
     }
 
-    const peliculas = programacion?.peliculas ?? {};
-    for (const movieId of Object.keys(peliculas)) {
-      const entry = peliculas[movieId] ?? {};
-      const datos = entry.datos_pelicula ?? {};
-      const titulo = (datos.short_name || datos.name || '').trim();
-      if (!titulo) continue;
-
-      const key = `${prgId}-${movieId}`;
-      if (!peliculasMap.has(key)) {
-        peliculasMap.set(key, { id: '', titulo, horarios: [] });
-      }
-      const peliculaData = peliculasMap.get(key)!;
-
-      const horarios = entry.horarios ?? {};
-      for (const horarioId of Object.keys(horarios)) {
-        const datosHorario = horarios[horarioId]?.datos_horario ?? {};
-        const hora = extractTime(datosHorario);
-        if (!hora) continue;
-        peliculaData.horarios.push({
-          horario: hora,
-          idioma: extractIdioma(datos),
-          formato: String(datosHorario.tipo ?? '').trim() || '2D',
-        });
-      }
-      peliculaData.horarios = uniqueHorarios(peliculaData.horarios);
+    if (cartelera.size > 0 || dryRun) {
+      break;
     }
+    if (Date.now() + POLL_INTERVAL_MS > deadline) {
+      break;
+    }
+    console.log('Skybox waiting for today programacion', { attempt, retryInMs: POLL_INTERVAL_MS });
+    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
   }
 
-  const mergedByTitle = new Map<string, Pelicula>();
-  for (const pelicula of peliculasMap.values()) {
-    const existing = mergedByTitle.get(pelicula.titulo);
-    if (existing) {
-      existing.horarios = uniqueHorarios([...existing.horarios, ...pelicula.horarios]);
-    } else {
-      mergedByTitle.set(pelicula.titulo, { ...pelicula, horarios: [...pelicula.horarios] });
-    }
+  console.log('Skybox today movies', cartelera.size);
+
+  if (dryRun) {
+    // Verificacion local: NO tocar git ni Telegram de produccion.
+    const totalHorarios = Array.from(cartelera.values()).reduce((s, p) => s + p.horarios.length, 0);
+    console.log(`DRY_RUN OK -> ${cartelera.size} peliculas, ${totalHorarios} horarios`);
+    console.log(JSON.stringify({ ciudades: [{ ciudad: 'Cochabamba', peliculas: Array.from(cartelera.values()) }], cine, fecha: fechaReporte }, null, 2).slice(0, 4000));
+    return;
   }
 
-  console.log('Skybox today movies', mergedByTitle.size);
   expect(
-    mergedByTitle.size,
-    `Skybox: cartelera vacía o sin funciones para ${todayIso}; no se publica`
+    cartelera.size,
+    `Skybox: cartelera vacía o sin funciones para ${todayIso} tras ${attempt} intento(s); no se publica`
   ).toBeGreaterThan(0);
 
   const ciudad: Ciudad = {
     ciudad: 'Cochabamba',
-    peliculas: Array.from(mergedByTitle.values()),
+    peliculas: Array.from(cartelera.values()),
   };
 
   const cineData = {
@@ -128,19 +114,81 @@ test('skybox-cochabamba', async ({ page }) => {
   await telegramPublisher.publicar(cineData, cine || '', fechaReporte);
 });
 
+async function fetchCartelera(page: Page, attempt: number): Promise<any> {
+  const response = await page.request.get(CARTELERA_URL, { timeout: FETCH_TIMEOUT_MS });
+  console.log('Skybox cartelera request', { url: CARTELERA_URL, attempt, status: response.status() });
+  if (!response.ok()) {
+    throw new Error(`Skybox get_data2 respondió HTTP ${response.status()}`);
+  }
+  return await response.json();
+}
+
+function extractTodayMovies(raw: any, todayIso: string): Map<string, Pelicula> {
+  const programaciones = raw && !Array.isArray(raw) ? raw : {};
+  const mergedByTitle = new Map<string, Pelicula>();
+
+  for (const prgId of Object.keys(programaciones)) {
+    const programacion = programaciones[prgId] as SkyboxProgramacionEntry;
+    const fecha = getDatePart(String(programacion?.datos_programacion?.start_datetime ?? ''));
+    if (fecha !== todayIso) {
+      continue;
+    }
+    console.log('Skybox programacion para hoy', { prgId, name: programacion?.datos_programacion?.name });
+
+    const peliculas = programacion?.peliculas ?? {};
+    for (const movieId of Object.keys(peliculas)) {
+      const entry = peliculas[movieId] ?? {};
+      const datos = entry.datos_pelicula ?? {};
+      const titulo = (datos.short_name || datos.name || '').trim();
+      if (!titulo) {
+        continue;
+      }
+
+      if (!mergedByTitle.has(titulo)) {
+        mergedByTitle.set(titulo, { id: '', titulo, horarios: [] });
+      }
+      const peliculaData = mergedByTitle.get(titulo)!;
+
+      const horarios = entry.horarios ?? {};
+      for (const horarioId of Object.keys(horarios)) {
+        const datosHorario = horarios[horarioId]?.datos_horario ?? {};
+        const hora = extractTime(datosHorario);
+        if (!hora) {
+          continue;
+        }
+        peliculaData.horarios.push({
+          horario: hora,
+          idioma: extractIdioma(datos),
+          formato: String(datosHorario.tipo ?? '').trim() || '2D',
+        });
+      }
+      peliculaData.horarios = uniqueHorarios(peliculaData.horarios);
+    }
+  }
+
+  return mergedByTitle;
+}
+
+function getTodayLaPazParts(): { year: number; month: number; day: number } {
+  // El contenedor corre en UTC; "hoy" debe calcularse en la zona horaria del cine.
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/La_Paz',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+  }).formatToParts(new Date());
+  const valueOf = (type: Intl.DateTimeFormatPartTypes): number =>
+    Number(parts.find((part) => part.type === type)?.value ?? '0');
+  return { year: valueOf('year'), month: valueOf('month'), day: valueOf('day') };
+}
+
 function getTodayIso(): string {
-  const hoy = new Date();
-  const year = hoy.getFullYear();
-  const month = String(hoy.getMonth() + 1).padStart(2, '0');
-  const day = String(hoy.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  const { year, month, day } = getTodayLaPazParts();
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
 function getTodayFormatted(): string {
-  const hoy = new Date();
-  const day = hoy.getDate();
-  const month = hoy.getMonth() + 1;
-  const year = hoy.getFullYear();
+  const { year, month, day } = getTodayLaPazParts();
   return `${day}/${month}/${year}`;
 }
 
