@@ -1,6 +1,6 @@
 import { writeFileSync, mkdirSync, readFileSync, existsSync } from 'fs';
 import { dirname } from 'path';
-
+  
 export class JsonFile {
   public static saveToJson(obj: any, filePath: string): void {
     try {
