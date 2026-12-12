@@ -7,7 +7,7 @@ export class JsonFile {
       // Create directory if it doesn't exist
       const dir = dirname(filePath);
       mkdirSync(dir, { recursive: true });
-
+   
       // Convert object to JSON and write to file (overwrites if exists)
       const jsonString = JSON.stringify(obj, null, 2);
       writeFileSync(filePath, jsonString, 'utf-8');
