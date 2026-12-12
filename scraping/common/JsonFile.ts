@@ -14,7 +14,7 @@ export class JsonFile {
     } catch (error) {
       throw new Error(`Error saving JSON to ${filePath}: ${error}`);
     }
-  }
+  } 
   
   public static getSavePath(): string {
     return '/opt/codes/horarios-cine';
