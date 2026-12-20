@@ -1,12 +1,13 @@
-import { test, expect, Page } from '@playwright/test';
+import { test, Page } from '@playwright/test';
 import dotenv from 'dotenv';
-import { parse } from 'path';
-import { JsonFile, Ciudad, Pelicula, Horario, SystemCommandExecutor, ProcessMovie, CineDataProcessor, TelegramPublisher, trackPosition } from './common/common';
+import { JsonFile, Ciudad, Pelicula, Horario, CineDataProcessor, TelegramPublisher, trackPosition } from './common/common';
+
+const CINEMARK_URL = 'https://www.cinemark.com.bo';
+const MOVIE_LINK_SELECTOR = 'a[data-testid="movie-link"]';
+const SCRAPER_BUILD = 'cinemark-bff-showtimes-v1';
 
 test('cinemark', async ({ page }) => {
 
-  let o = 0;
-  let count = 0;
   const ciudadArray: Ciudad[] = [];
   dotenv.config();
 
@@ -20,47 +21,32 @@ test('cinemark', async ({ page }) => {
   // Crear instancia de TelegramPublisher
   const telegramPublisher = new TelegramPublisher(token || '', chatId || '', telegram || '');
 
+  const dryRun = process.env.DRY_RUN === 'TRUE';
 
+  console.log(`[CINEMARK SCRAPER] BUILD=${SCRAPER_BUILD} SOURCE=dynamic-showtimes-api`);
   console.log("Iniciando");
-  await page.goto('https://www.cinemark.com.bo/');
-  console.log("esperando carga");
-  // espero a que cargue 20 segundos la pagina
-  await page.waitForTimeout(10000);
+  await navega(page, CINEMARK_URL);
   console.log("pagina cargada");
-  // guardo una captura 
   await cierraPopup(page);
   console.log("popup cerrado");
-  await page.screenshot({ path: `/opt/osbo/cinemarkiiiii${o}.png`, fullPage: true });
-  // las lista de pelis tiene este class MuiGrid-root MuiGrid-container MuiGrid-spacing-lg-6 mui-s6q88m
-  const contenedor = await page.locator('.MuiGrid-root.MuiGrid-container.MuiGrid-spacing-lg-6.mui-s6q88m');
-  // cada peli tiene este class MuiGrid-root MuiGrid-item MuiGrid-grid-sm-6 MuiGrid-grid-md-3 mui-mfo1dw
-  const pelis = contenedor.locator('.MuiGrid-root.MuiGrid-item.MuiGrid-grid-sm-6.MuiGrid-grid-md-3.mui-mfo1dw');
-  console.log("Peliculas encontradas:", await pelis.count());
-  await page.screenshot({ path: `/opt/osbo/cinemark${o}.png`, fullPage: true });
-  const ciudad: Ciudad = {} as Ciudad;
-  ciudad.ciudad = "Santa Cruz";
-  ciudad.peliculas = [];
-  // recorro la lista si hay lista
-  for (let i = 0; i < await pelis.count(); i++) {
-    const peli = pelis.nth(i);
-    // click() normal se cuelga: el header sticky #cnk-header tapa el item al hacer scroll y bloquea el click
-    await peli.locator('a[data-testid="movie-link"]').evaluate((el) => (el as HTMLElement).click());
-    await page.waitForTimeout(5000);
-    await page.screenshot({ path: `/opt/osbo/cinemark-peli${o}-${i}-before.png`, fullPage: true });
-    ciudad.peliculas[i] = await procesapelicula(page);
-    // capturo pantalla de la pelicula
-    await page.screenshot({ path: `/opt/osbo/cinemark-peli${o}-${i}.png`, fullPage: true });
-    await page.goBack();
-    await page.waitForTimeout(5000);
-    await cierraPopup(page);
 
+  // Cinemark carga la cartelera desde su BFF. Leer la API evita depender del
+  // HTML y de que los componentes React hayan terminado de renderizar.
+  let ciudad = await obtieneCarteleraDesdeApi(page);
+
+  // Fallback para no perder la cartelera si el BFF cambia temporalmente.
+  if (!ciudad) {
+    console.warn('API de Cinemark no disponible; usando el DOM renderizado.');
+    await page.waitForTimeout(8000);
+    ciudad = await obtieneCarteleraDesdeDom(page);
   }
 
-
   ciudadArray.push(ciudad);
+  const totalHorarios = ciudad.peliculas.reduce((total, pelicula) => total + pelicula.horarios.length, 0);
+  if (totalHorarios === 0) {
+    throw new Error('Cinemark no entregó ningún horario; se evita guardar/publicar una cartelera vacía.');
+  }
 
-  // obtengo ruta de guardado
-  const savePath = JsonFile.getSavePath() + JsonFile.getDocsPath();
   // creao un objeto cine con las ciudades y la fecha
   const cineData = {
     ciudades: ciudadArray,
@@ -68,121 +54,267 @@ test('cinemark', async ({ page }) => {
     fecha: await diahoycompleto()
   };
 
+  if (dryRun) {
+    // Verificacion local: NO tocar git ni Telegram de produccion.
+    const total = ciudadArray.reduce((s, c) => s + c.peliculas.length, 0);
+    const horarios = ciudadArray.reduce((s, c) => s + c.peliculas.reduce((a, p) => a + p.horarios.length, 0), 0);
+    console.log(`DRY_RUN OK -> ${total} peliculas, ${horarios} horarios`);
+    console.log(JSON.stringify(cineData, null, 2).slice(0, 4000));
+    return;
+  }
+
   // Procesar y guardar datos del cine
   await CineDataProcessor.processCineData(cineData, "4.json");
 
   // Publicar en Telegram
   await telegramPublisher.publicar(cineData, cine || '', await diahoycompleto());
 });
-async function cierraPopup(page: Page) {
-  try {
-    const otherbu = page.locator('.modal-cookies__accept-button');
-    if (await otherbu.count() > 0) {
-      try {
-        await otherbu.nth(0).click({ timeout: 3000 });
-      } catch (e) {
-        console.log('No se pudo cerrar cookie modal');
-      }
-    }
-    // ahy otro boton posible con esta clase que tambien hhay que hacer lo mismo MuiButtonBase-root MuiButton-root MuiButton-icon MuiButton-iconFilled MuiButton-sizeMedium MuiButton-iconSizeMedium MuiButton-colorFilled MuiButton-root MuiButton-icon MuiButton-iconFilled MuiButton-sizeMedium MuiButton-iconSizeMedium MuiButton-colorFilled mui-ln6w1i
-    const otherbu2 = page.locator('.MuiButtonBase-root.MuiButton-root.MuiButton-icon.MuiButton-iconFilled.MuiButton-sizeMedium.MuiButton-iconSizeMedium.MuiButton-colorFilled.mui-ln6w1i');
-    if (await otherbu2.count() > 0) {
-      try {
-        await otherbu2.nth(0).click({ timeout: 3000 });
-      } catch (e) {
-        console.log('No se pudo cerrar cookie modal 2');
-      }
-    }
-  } catch (e) {
-    console.log('Cookie modal check falló');
-  }
 
+const SANTA_CRUZ_THEATER_ID = 2800;
+
+type ApiShowtime = {
+  movieId?: string;
+  movieName?: string;
+  corporateId?: string;
+  language?: { name?: string };
+  formats?: Array<{ name?: string }>;
+  sessionFormat?: string;
+  sessionDisplayDate?: string;
+  sessionDateTime?: string;
+};
+
+async function obtieneCarteleraDesdeApi(page: Page): Promise<Ciudad | null> {
   try {
-    const button = page.locator('.close.closeMovie');
-    if (await button.count() > 0) {
-      try {
-        await button.nth(0).click({ timeout: 3000 });
-      } catch (e) {
-        console.log('No se pudo cerrar movie modal');
-      }
+    await page.waitForTimeout(8000);
+    const hrefs = await extraeHrefsPeliculas(page);
+    if (hrefs.length === 0) {
+      throw new Error('Cinemark no entregó enlaces de películas');
     }
-  } catch (e) {
-    console.log('Movie modal check falló');
+
+    const peliculas: Pelicula[] = [];
+    for (const href of hrefs) {
+      const showtimesResponsePromise = page.waitForResponse((response) => {
+        if (!response.url().includes('/api/cinema/showtimes?')) return false;
+        const requestUrl = new URL(response.url());
+        return requestUrl.searchParams.get('theater') === String(SANTA_CRUZ_THEATER_ID);
+      }, { timeout: 30000 }).catch(() => null);
+
+      await navega(page, new URL(href, CINEMARK_URL).toString());
+      await cierraPopup(page);
+
+      const showtimesResponse = await showtimesResponsePromise;
+      const titulo = await obtieneTitulo(page);
+      if (!showtimesResponse || !showtimesResponse.ok()) {
+        console.warn(`  ${titulo}: no se recibió showtimes`);
+        continue;
+      }
+
+      const showtimesPayload = await showtimesResponse.json() as { data?: ApiShowtime[] };
+      const today = fechaBoliviaIso();
+      const showtimes = (showtimesPayload.data || []).filter((showtime) => {
+        const date = showtime.sessionDisplayDate || showtime.sessionDateTime?.slice(0, 10);
+        return date === today;
+      });
+      const horarios = showtimes
+        .filter((showtime) => showtime.sessionDateTime)
+        .map((showtime) => ({
+          horario: horaBolivia(showtime.sessionDateTime as string),
+          idioma: showtime.language?.name || '',
+          formato: showtime.formats?.[0]?.name || showtime.sessionFormat || '',
+        } as Horario));
+
+      // Algunas películas activas cargan las funciones en una segunda petición.
+      // Si la respuesta API llega vacía, usamos el DOM ya renderizado como respaldo.
+      if (horarios.length === 0) {
+        await page.waitForSelector('.showtime-card-item', { state: 'attached', timeout: 8000 }).catch(() => {});
+        const domMovie = await procesapelicula(page);
+        horarios.push(...domMovie.horarios);
+      }
+
+      // La API también devuelve próximos estrenos, que correctamente no tienen
+      // funciones hoy. No deben aparecer en la cartelera publicada.
+      if (horarios.length === 0) {
+        continue;
+      }
+
+      const tituloFinal = showtimes[0]?.movieName || titulo;
+      peliculas.push({
+        id: showtimes[0]?.movieId || '',
+        titulo: tituloFinal,
+        horarios,
+      });
+      console.log(`  ${tituloFinal} -> ${horarios.length} horarios`);
+    }
+
+    console.log("Peliculas con horarios:", peliculas.length);
+    return { ciudad: "Santa Cruz", peliculas };
+  } catch (error) {
+    console.warn(`No se pudo leer la API de Cinemark: ${String(error)}`);
+    return null;
   }
 }
 
-// funcion con la fecha de ma;ana dia mes a;o
+async function extraeHrefsPeliculas(page: Page): Promise<string[]> {
+  await page.waitForSelector(
+    `${MOVIE_LINK_SELECTOR}, a[href*="/pelicula/"]`,
+    { state: 'attached', timeout: 30000 }
+  );
+
+  return page.evaluate(() => {
+    const stable = Array.from(document.querySelectorAll('a[data-testid="movie-link"]'));
+    const links = stable.length > 0
+      ? stable
+      : Array.from(document.querySelectorAll('a[href*="/pelicula/"]'))
+        .filter((a) => !a.matches('[data-testid="hero-banner"]'));
+    return Array.from(new Set(
+      links.map((a) => a.getAttribute('href') || '').filter((h) => /^\/pelicula\/[^/]+$/.test(h))
+    ));
+  });
+}
+
+async function obtieneTitulo(page: Page): Promise<string> {
+  const titulo = page.locator('[data-testid="movie-title"], h1, h2').first();
+  return ((await titulo.count()) > 0 ? await titulo.innerText() : '').trim();
+}
+
+function horaBolivia(isoDate: string): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'America/La_Paz',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(isoDate));
+  const hour = parts.find((part) => part.type === 'hour')?.value || '';
+  const minute = parts.find((part) => part.type === 'minute')?.value || '';
+  return `${hour === '24' ? '00' : hour}:${minute}`;
+}
+
+function fechaBoliviaIso(): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/La_Paz',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const year = parts.find((part) => part.type === 'year')?.value || '';
+  const month = parts.find((part) => part.type === 'month')?.value || '';
+  const day = parts.find((part) => part.type === 'day')?.value || '';
+  return `${year}-${month}-${day}`;
+}
+
+async function obtieneCarteleraDesdeDom(page: Page): Promise<Ciudad> {
+  const hrefs = await extraeHrefsPeliculas(page);
+  if (hrefs.length === 0) {
+    throw new Error('Cinemark cargó la página, pero no entregó enlaces de películas.');
+  }
+  console.log("Peliculas encontradas:", hrefs.length);
+
+  const ciudad: Ciudad = { ciudad: "Santa Cruz", peliculas: [] };
+  for (let i = 0; i < hrefs.length; i++) {
+    const url = new URL(hrefs[i], CINEMARK_URL).toString();
+    await navega(page, url);
+    await page.waitForSelector('h1, [data-testid="movie-title"]', { timeout: 30000 });
+    await cierraPopup(page);
+    await page.waitForSelector('.showtime-card-item', { state: 'attached', timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(500);
+    const peli = await procesapelicula(page);
+    if (!peli.titulo) {
+      console.log(`  [${i}] sin titulo, salto`);
+      continue;
+    }
+    ciudad.peliculas.push(peli);
+    console.log(`  [${i}] ${peli.titulo} -> ${peli.horarios.length} horarios`);
+  }
+  return ciudad;
+}
+
+async function navega(page: Page, url: string) {
+  let ultimoError: unknown;
+  for (let intento = 1; intento <= 3; intento++) {
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      return;
+    } catch (error) {
+      ultimoError = error;
+      if (intento < 3) await page.waitForTimeout(1500 * intento);
+    }
+  }
+  throw new Error(`No se pudo cargar ${url}: ${String(ultimoError)}`);
+}
+
+async function cierraPopup(page: Page) {
+  // cookie modal: los hashes cambian, priorizo texto estable primero
+  const cookies = [
+    'button:has-text("Acepto")',
+    'button:has-text("Aceptar")',
+    '.modal-cookies__accept-button',
+  ];
+  for (const sel of cookies) {
+    try {
+      const l = page.locator(sel);
+      if (await l.count() > 0) { await l.first().click({ timeout: 2000 }); }
+    } catch (e) { /* ignore */ }
+  }
+  // movie modal
+  try {
+    const button = page.locator('.close.closeMovie');
+    if (await button.count() > 0) {
+      await button.nth(0).click({ timeout: 2000 });
+    }
+  } catch (e) { /* ignore */ }
+}
+
+// funcion con la fecha de hoy dia mes a;o
 async function diahoycompleto() {
-  const hoy = new Date();
+  const hoy = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/La_Paz' }));
   const dia = hoy.getDate();
   const mes = hoy.getMonth() + 1; // Los meses son indexados desde 0
   const anio = hoy.getFullYear();
   return `${dia}/${mes}/${anio}`;
 }
 
-async function ciudadString(ciudad: Ciudad): Promise<string> {
-  let ciudadString = `Ciudad: ${ciudad.ciudad}\n`;
-  for (const pelicula of ciudad.peliculas) {
-    ciudadString += `<b>${pelicula.titulo}</b>\n`;
-    for (const horario of pelicula.horarios) {
-      ciudadString += `${horario.horario} - ${horario.idioma} - ${horario.formato}\n`;
-    }
-    ciudadString += '\n';
-  }
-  ciudadString += `Ciudad: ${ciudad.ciudad}\n`;
-  return ciudadString;
-}
+// Lee titulo + horarios de una pelicula SIN depender de clases con hash.
 async function procesapelicula(page: Page): Promise<Pelicula> {
   const peli = {} as Pelicula;
-  // titulo tiene el class MuiTypography-root MuiTypography-h1 mui-129h4q2
-  const titulo = await page.locator('.MuiTypography-root.MuiTypography-h1.mui-129h4q2').first();
-  peli.titulo = (await titulo.innerText()) || '';
-  console.log("Procesando pelicula:", peli.titulo);
+
+  // Preferir identificadores semánticos; h1 queda como respaldo.
+  const titulo = page.locator('[data-testid="movie-title"], h1, h2').first();
+  peli.titulo = ((await titulo.count()) > 0 ? (await titulo.innerText()) : '').trim();
   peli.horarios = [];
-  const listaHorarios = page.locator('.MuiBox-root.mui-1onlnyv').first();
-  const tithorarios = listaHorarios.locator('.MuiBox-root.mui-ct48ax');
-  const dethorarios = listaHorarios.locator('.MuiBox-root.mui-13wu688');
-  console.log("Grupos de horarios encontrados:", await tithorarios.count());
-  console.log("Grupos de horarios encontrados(det):", await dethorarios.count());
-  for (let j = 0; j < await tithorarios.count(); j++) {
-    const itemtitulo = tithorarios.nth(j);
-    const itemdethorarios = dethorarios.nth(j);
-    const horario = {} as Horario;
-    const lenguajediv = itemtitulo.locator('.MuiTypography-root.MuiTypography-body2.mui-1xj2a7k');
 
-    if (await lenguajediv.count() > 0) {
-      const idioma = await lenguajediv.textContent();
-      // el idioma viene con un "·"
-      const idiomaclean = idioma ? idioma.replace('·', '').trim() : '';
-      horario.idioma = idiomaclean;
-      console.log("Idioma encontrado:", horario.idioma);
+  // Para cada horario subo al ancestro mas chico que tenga una cabecera de idioma ("·").
+  // De esa misma cabecera saco formato (p ej "2D") y idioma (p ej "Doblada").
+  const extracted = await page.evaluate(() => {
+    const scope = document.querySelector('[data-testid="sessions"]') || document.body;
+    const items = Array.from(scope.querySelectorAll(
+      '[data-testid="showtime-card-item"], .showtime-card-item'
+    )) as HTMLElement[];
 
-    }
-    const formato = itemtitulo.locator('.MuiTypography-root.MuiTypography-body2.mui-1ag1kpk');
-    if (await formato.count() > 0) {
-      horario.formato = (await formato.textContent() || '').trim();
-      console.log("Formato encontrado:", horario.formato);
-    }
+    const clean = (s: string | null) => (s || '').trim();
 
-    // usamos la clase estable "showtime-card-item" en vez del hash mui- que cambia con cada build
-    const lista = itemdethorarios.locator('.showtime-card-item');
-    if (await lista.count() > 0) {
-      for (let k = 0; k < await lista.count(); k++) {
-        const horaItem = lista.nth(k);
-        // creo copia de horario
-        const horariocp = { ...horario };
-        horariocp.horario = await horaItem.innerText();
-        //LOS HORARIOS terminan en hs , los quiero quitar aqui
-        horariocp.horario = horariocp.horario.replace('hs', '').trim();
-        peli.horarios.push(horariocp);
-        console.log("Horario encontrado:", horariocp.horario);
+    return items.map((item) => {
+      let anc: HTMLElement | null = item;
+      let headers: string[] = [];
+      while (anc && anc !== scope.parentElement) {
+        const hs = Array.from(anc.querySelectorAll('p, span'))
+          .filter((p) => !p.closest('.showtime-card-item'))
+          .map((p) => clean(p.textContent))
+          .filter(Boolean);
+        if (hs.some((x) => x.includes('·'))) { headers = hs; break; }
+        anc = anc.parentElement as HTMLElement;
       }
+      const idiomaRaw = headers.find((h) => h.includes('·')) || '';
+      const formato = headers.find((h) => !h.includes('·')) || '';
+      const idioma = idiomaRaw.replace('·', '').trim();
+      const horario = clean(item.textContent).match(/\b\d{1,2}:\d{2}/)?.[0] || '';
+      return { horario, idioma, formato };
+    });
+  });
 
-
-    }
-
-
+  for (const h of extracted) {
+    if (!h.horario) continue;
+    peli.horarios.push({ horario: h.horario, idioma: h.idioma, formato: h.formato } as Horario);
   }
+
   return peli;
 }
-
