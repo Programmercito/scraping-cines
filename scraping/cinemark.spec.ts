@@ -2,6 +2,9 @@ import { test, Page } from '@playwright/test';
 import dotenv from 'dotenv';
 import { JsonFile, Ciudad, Pelicula, Horario, CineDataProcessor, TelegramPublisher, trackPosition } from './common/common';
 
+const CINEMARK_URL = 'https://www.cinemark.com.bo';
+const MOVIE_LINK_SELECTOR = 'a[data-testid="movie-link"]';
+
 test('cinemark', async ({ page }) => {
 
   const ciudadArray: Ciudad[] = [];
@@ -20,20 +23,34 @@ test('cinemark', async ({ page }) => {
   const dryRun = process.env.DRY_RUN === 'TRUE';
 
   console.log("Iniciando");
-  await page.goto('https://www.cinemark.com.bo/', { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(8000);
+  await navega(page, CINEMARK_URL);
   console.log("pagina cargada");
   await cierraPopup(page);
+  // La cartelera se completa progresivamente; esperar evita capturar solo los
+  // primeros elementos renderizados por Next.js.
+  await page.waitForTimeout(8000);
   console.log("popup cerrado");
 
-  // NO usar clases con hash (mui-XXXX): cambian en cada build y rompen el cron.
-  // El link de cada pelicula tiene el data-testid estable "movie-link".
-  await page.waitForSelector('a[data-testid="movie-link"]', { timeout: 20000 }).catch(() => {});
-
-  // recolecto los href de cada pelicula (distintos) desde la cartelera
-  const hrefs: string[] = await page.$$eval('a[data-testid="movie-link"]', (as) =>
-    Array.from(new Set(as.map((a) => a.getAttribute('href') || '').filter((h) => h.startsWith('/pelicula'))))
+  // El sitio carga parte de la cartelera en el cliente. No continuar silenciosamente
+  // si cambia el selector o la página entrega una respuesta incompleta.
+  await page.waitForSelector(
+    `${MOVIE_LINK_SELECTOR}, a[href*="/pelicula/"]`,
+    { state: 'attached', timeout: 30000 }
   );
+
+  const hrefs: string[] = await page.evaluate(() => {
+    const stable = Array.from(document.querySelectorAll('a[data-testid="movie-link"]'));
+    const links = stable.length > 0
+      ? stable
+      : Array.from(document.querySelectorAll('a[href*="/pelicula/"]'))
+        .filter((a) => !a.matches('[data-testid="hero-banner"]'));
+    return Array.from(new Set(
+      links.map((a) => a.getAttribute('href') || '').filter((h) => /^\/pelicula\/[^/]+$/.test(h))
+    ));
+  });
+  if (hrefs.length === 0) {
+    throw new Error('Cinemark cargó la página, pero no entregó enlaces de películas.');
+  }
   console.log("Peliculas encontradas:", hrefs.length);
 
   const ciudad: Ciudad = {} as Ciudad;
@@ -41,12 +58,13 @@ test('cinemark', async ({ page }) => {
   ciudad.peliculas = [];
 
   for (let i = 0; i < hrefs.length; i++) {
-    const url = 'https://www.cinemark.com.bo' + hrefs[i];
-    await page.goto(url, { waitUntil: 'domcontentloaded' });
-    // espero el bloque de funciones (estable por data-testid) en vez del hash
-    await page.waitForSelector('[data-testid="sessions"], h1', { timeout: 20000 }).catch(() => {});
-    await page.waitForTimeout(1500);
+    const url = new URL(hrefs[i], CINEMARK_URL).toString();
+    await navega(page, url);
+    await page.waitForSelector('h1, [data-testid="movie-title"]', { timeout: 30000 });
     await cierraPopup(page);
+    // Los horarios llegan después del HTML inicial mediante una petición del cliente.
+    await page.waitForSelector('.showtime-card-item', { state: 'attached', timeout: 8000 }).catch(() => {});
+    await page.waitForTimeout(500);
     const peli = await procesapelicula(page);
     if (!peli.titulo) {
       console.log(`  [${i}] sin titulo, salto`);
@@ -57,6 +75,10 @@ test('cinemark', async ({ page }) => {
   }
 
   ciudadArray.push(ciudad);
+  const totalHorarios = ciudad.peliculas.reduce((total, pelicula) => total + pelicula.horarios.length, 0);
+  if (totalHorarios === 0) {
+    throw new Error('Cinemark no entregó ningún horario; se evita guardar/publicar una cartelera vacía.');
+  }
 
   // creao un objeto cine con las ciudades y la fecha
   const cineData = {
@@ -80,6 +102,20 @@ test('cinemark', async ({ page }) => {
   // Publicar en Telegram
   await telegramPublisher.publicar(cineData, cine || '', await diahoycompleto());
 });
+
+async function navega(page: Page, url: string) {
+  let ultimoError: unknown;
+  for (let intento = 1; intento <= 3; intento++) {
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      return;
+    } catch (error) {
+      ultimoError = error;
+      if (intento < 3) await page.waitForTimeout(1500 * intento);
+    }
+  }
+  throw new Error(`No se pudo cargar ${url}: ${String(ultimoError)}`);
+}
 
 async function cierraPopup(page: Page) {
   // cookie modal: los hashes cambian, priorizo texto estable primero
@@ -105,7 +141,7 @@ async function cierraPopup(page: Page) {
 
 // funcion con la fecha de hoy dia mes a;o
 async function diahoycompleto() {
-  const hoy = new Date();
+  const hoy = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/La_Paz' }));
   const dia = hoy.getDate();
   const mes = hoy.getMonth() + 1; // Los meses son indexados desde 0
   const anio = hoy.getFullYear();
@@ -116,8 +152,8 @@ async function diahoycompleto() {
 async function procesapelicula(page: Page): Promise<Pelicula> {
   const peli = {} as Pelicula;
 
-  // titulo: primer h1 de la pagina de detalle
-  const titulo = page.locator('h1').first();
+  // Preferir identificadores semánticos; h1 queda como respaldo.
+  const titulo = page.locator('[data-testid="movie-title"], h1, h2').first();
   peli.titulo = ((await titulo.count()) > 0 ? (await titulo.innerText()) : '').trim();
   peli.horarios = [];
 
@@ -125,7 +161,9 @@ async function procesapelicula(page: Page): Promise<Pelicula> {
   // De esa misma cabecera saco formato (p ej "2D") y idioma (p ej "Doblada").
   const extracted = await page.evaluate(() => {
     const scope = document.querySelector('[data-testid="sessions"]') || document.body;
-    const items = Array.from(scope.querySelectorAll('.showtime-card-item')) as HTMLElement[];
+    const items = Array.from(scope.querySelectorAll(
+      '[data-testid="showtime-card-item"], .showtime-card-item'
+    )) as HTMLElement[];
 
     const clean = (s: string | null) => (s || '').trim();
 
@@ -133,7 +171,7 @@ async function procesapelicula(page: Page): Promise<Pelicula> {
       let anc: HTMLElement | null = item;
       let headers: string[] = [];
       while (anc && anc !== scope.parentElement) {
-        const hs = Array.from(anc.querySelectorAll('p.MuiTypography-body2'))
+        const hs = Array.from(anc.querySelectorAll('p, span'))
           .filter((p) => !p.closest('.showtime-card-item'))
           .map((p) => clean(p.textContent))
           .filter(Boolean);
@@ -143,7 +181,7 @@ async function procesapelicula(page: Page): Promise<Pelicula> {
       const idiomaRaw = headers.find((h) => h.includes('·')) || '';
       const formato = headers.find((h) => !h.includes('·')) || '';
       const idioma = idiomaRaw.replace('·', '').trim();
-      const horario = clean(item.textContent).replace(/hs/gi, '').trim();
+      const horario = clean(item.textContent).match(/\b\d{1,2}:\d{2}/)?.[0] || '';
       return { horario, idioma, formato };
     });
   });
