@@ -115,6 +115,16 @@ async function obtieneCarteleraDesdeApi(page: Page): Promise<Ciudad | null> {
         const date = showtime.sessionDisplayDate || showtime.sessionDateTime?.slice(0, 10);
         return date === today;
       });
+
+      // La página puede quedar posicionada en una fecha futura (por ejemplo,
+      // 29/DIC). Si la API respondió correctamente pero no tiene funciones
+      // para hoy, no leer el DOM: el DOM reflejaría esa fecha seleccionada y
+      // contaminaría la cartelera de hoy.
+      if (showtimes.length === 0) {
+        console.log(`  ${titulo}: sin horarios para ${today}; se ignora la fecha seleccionada en pantalla`);
+        continue;
+      }
+
       const horarios = showtimes
         .filter((showtime) => showtime.sessionDateTime)
         .map((showtime) => ({
@@ -122,14 +132,6 @@ async function obtieneCarteleraDesdeApi(page: Page): Promise<Ciudad | null> {
           idioma: showtime.language?.name || '',
           formato: showtime.formats?.[0]?.name || showtime.sessionFormat || '',
         } as Horario));
-
-      // Algunas películas activas cargan las funciones en una segunda petición.
-      // Si la respuesta API llega vacía, usamos el DOM ya renderizado como respaldo.
-      if (horarios.length === 0) {
-        await page.waitForSelector('.showtime-card-item', { state: 'attached', timeout: 8000 }).catch(() => {});
-        const domMovie = await procesapelicula(page);
-        horarios.push(...domMovie.horarios);
-      }
 
       // La API también devuelve próximos estrenos, que correctamente no tienen
       // funciones hoy. No deben aparecer en la cartelera publicada.
@@ -156,16 +158,17 @@ async function obtieneCarteleraDesdeApi(page: Page): Promise<Ciudad | null> {
 
 async function extraeHrefsPeliculas(page: Page): Promise<string[]> {
   await page.waitForSelector(
-    `${MOVIE_LINK_SELECTOR}, a[href*="/pelicula/"]`,
+    `${MOVIE_LINK_SELECTOR}`,
     { state: 'attached', timeout: 30000 }
   );
 
   return page.evaluate(() => {
-    const stable = Array.from(document.querySelectorAll('a[data-testid="movie-link"]'));
-    const links = stable.length > 0
-      ? stable
-      : Array.from(document.querySelectorAll('a[href*="/pelicula/"]'))
-        .filter((a) => !a.matches('[data-testid="hero-banner"]'));
+    // La portada también contiene carruseles de destacados/próximos estrenos.
+    // Solo los cards de la grilla de Cartelera representan la cartelera
+    // principal; no debemos abrir todos los enlaces disponibles.
+    const links = Array.from(document.querySelectorAll('a[data-testid="movie-link"]'))
+      .filter((a) => a.closest('.MuiGrid-grid-md-3') !== null);
+
     return Array.from(new Set(
       links.map((a) => a.getAttribute('href') || '').filter((h) => /^\/pelicula\/[^/]+$/.test(h))
     ));
